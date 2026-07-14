@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import attrs
 import torch
@@ -38,6 +38,106 @@ from pid._src.models.pixeldit_model import PixelDiTModel, PixelDiTModelConfig
 from pid._src.utils.device import make_generator, randn_tensor
 
 logger = logging.getLogger(__name__)
+_MPS_TILE_SIZE = 1024
+_MPS_TILE_OVERLAP = 128
+
+
+def _tile_ranges(length: int, tile_size: int, overlap: int) -> list[tuple[int, int]]:
+    if tile_size <= overlap or overlap < 0:
+        raise ValueError(f"Expected tile_size > overlap >= 0, got tile_size={tile_size}, overlap={overlap}")
+    if length <= tile_size:
+        return [(0, length)]
+
+    starts = list(range(0, length - tile_size + 1, tile_size - overlap))
+    final_start = length - tile_size
+    if starts[-1] != final_start:
+        starts.append(final_start)
+    return [(start, start + tile_size) for start in starts]
+
+
+def _axis_blend_weight(
+    length: int,
+    leading_overlap: int,
+    trailing_overlap: int,
+) -> torch.Tensor:
+    weight = torch.ones(length, dtype=torch.float32)
+    if leading_overlap:
+        weight[:leading_overlap] *= torch.linspace(0, 1, leading_overlap + 2, dtype=torch.float32)[1:-1]
+    if trailing_overlap:
+        weight[-trailing_overlap:] *= torch.linspace(1, 0, trailing_overlap + 2, dtype=torch.float32)[1:-1]
+    return weight
+
+
+def _sample_spatial_tiles(
+    noise: torch.Tensor,
+    lq_latent: torch.Tensor,
+    sample_tile: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    max_output_size: int = _MPS_TILE_SIZE,
+    overlap: int = _MPS_TILE_OVERLAP,
+) -> torch.Tensor:
+    """Sample overlapping spatial tiles and blend them into one full-resolution image."""
+    image_h, image_w = noise.shape[-2:]
+    latent_h, latent_w = lq_latent.shape[-2:]
+    if image_h % latent_h or image_w % latent_w:
+        raise ValueError(
+            f"Tiled PiD requires integer output/latent scale, got output={(image_h, image_w)} "
+            f"and latent={(latent_h, latent_w)}"
+        )
+
+    scale_h, scale_w = image_h // latent_h, image_w // latent_w
+    tile_h = max(1, max_output_size // scale_h)
+    tile_w = max(1, max_output_size // scale_w)
+    overlap_h = min(tile_h - 1, overlap // scale_h)
+    overlap_w = min(tile_w - 1, overlap // scale_w)
+    y_ranges = _tile_ranges(latent_h, tile_h, overlap_h)
+    x_ranges = _tile_ranges(latent_w, tile_w, overlap_w)
+    if len(y_ranges) == len(x_ranges) == 1:
+        return sample_tile(noise, lq_latent)
+
+    logger.info(
+        "MPS tiled attention: %d tiles, output=%dx%d, tile<=%d, overlap=%d",
+        len(y_ranges) * len(x_ranges),
+        image_h,
+        image_w,
+        max_output_size,
+        overlap,
+    )
+    output_sum = torch.zeros(noise.shape, dtype=torch.float32, device="cpu")
+    weight_sum = torch.zeros((1, 1, image_h, image_w), dtype=torch.float32, device="cpu")
+    tile_count = len(y_ranges) * len(x_ranges)
+    tile_index = 0
+
+    for yi, (latent_top, latent_bottom) in enumerate(y_ranges):
+        output_top, output_bottom = latent_top * scale_h, latent_bottom * scale_h
+        leading_y = (y_ranges[yi - 1][1] - latent_top) * scale_h if yi else 0
+        trailing_y = (latent_bottom - y_ranges[yi + 1][0]) * scale_h if yi + 1 < len(y_ranges) else 0
+        weight_y = _axis_blend_weight(output_bottom - output_top, leading_y, trailing_y)
+
+        for xi, (latent_left, latent_right) in enumerate(x_ranges):
+            tile_index += 1
+            output_left, output_right = latent_left * scale_w, latent_right * scale_w
+            leading_x = (x_ranges[xi - 1][1] - latent_left) * scale_w if xi else 0
+            trailing_x = (latent_right - x_ranges[xi + 1][0]) * scale_w if xi + 1 < len(x_ranges) else 0
+            weight_x = _axis_blend_weight(output_right - output_left, leading_x, trailing_x)
+            weight = weight_y[:, None] * weight_x[None, :]
+
+            logger.info(
+                "MPS tile %d/%d: output y=%d:%d x=%d:%d",
+                tile_index,
+                tile_count,
+                output_top,
+                output_bottom,
+                output_left,
+                output_right,
+            )
+            tile_noise = noise[..., output_top:output_bottom, output_left:output_right]
+            tile_latent = lq_latent[..., latent_top:latent_bottom, latent_left:latent_right]
+            tile_output = sample_tile(tile_noise, tile_latent).float().cpu()
+            output_sum[..., output_top:output_bottom, output_left:output_right] += tile_output * weight
+            weight_sum[..., output_top:output_bottom, output_left:output_right] += weight
+
+    return (output_sum / weight_sum).to(device=noise.device, dtype=noise.dtype)
 
 
 @attrs.define(slots=False)
@@ -331,39 +431,43 @@ class PidInferenceModel(PixelDiTModel):
             generator=gen,
         )
 
-        autocast_ctx = self._autocast_context()
         self.net.eval()
-        # Select the net to run: a torch.compile-wrapped net (built/cached per output
-        # resolution) when --compile is armed, else the eager net.
         text_len = min(caption_embs.shape[1], self.net.txt_max_length)
-        net = self._maybe_compile_net(img_h, img_w, text_len)
-
         effective_steps = num_steps if num_steps is not None else self.config.student_sample_steps
+        t_list = self._get_t_list(device=self.device, num_steps=num_steps) if effective_steps != 1 else None
 
-        if effective_steps == 1:
-            t_student = torch.full((B,), self.config.student_timestep, device=self.device, dtype=torch.float32)
-            t_student_scaled = t_student * self.fm_trainer.timescale
-            with autocast_ctx:
-                v_student = net(
-                    noise,
-                    t_student_scaled,
-                    caption_embs,
-                    lq_video_or_image=None,
-                    lq_latent=lq_latent,
-                    degrade_sigma=degrade_sigma_tensor,
-                )
-                x0_student = self._velocity_to_x0(noise, v_student, t_student)
-        else:
-            t_list = self._get_t_list(device=self.device, num_steps=num_steps)
-            x0_student = self._student_sample_loop(
-                noise,
+        def sample(tile_noise: torch.Tensor, tile_lq_latent: torch.Tensor) -> torch.Tensor:
+            # Select the net per tile shape so optional torch.compile caching remains correct.
+            net = self._maybe_compile_net(tile_noise.shape[-2], tile_noise.shape[-1], text_len)
+            if effective_steps == 1:
+                t_student = torch.full((B,), self.config.student_timestep, device=self.device, dtype=torch.float32)
+                t_student_scaled = t_student * self.fm_trainer.timescale
+                with self._autocast_context():
+                    v_student = net(
+                        tile_noise,
+                        t_student_scaled,
+                        caption_embs,
+                        lq_video_or_image=None,
+                        lq_latent=tile_lq_latent,
+                        degrade_sigma=degrade_sigma_tensor,
+                    )
+                return self._velocity_to_x0(tile_noise, v_student, t_student)
+
+            return self._student_sample_loop(
+                tile_noise,
                 t_list,
                 caption_embs,
-                lq_latent,
+                tile_lq_latent,
                 degrade_sigma_tensor,
                 generator=gen,
                 net=net,
             )
+
+        # MPS SDPA materializes a quadratic score buffer; spatial tiles bound it.
+        if self.device.type == "mps" and max(img_h, img_w) > _MPS_TILE_SIZE:
+            x0_student = _sample_spatial_tiles(noise, lq_latent, sample)
+        else:
+            x0_student = sample(noise, lq_latent)
 
         return x0_student.clamp(-1, 1).unsqueeze(2)
 

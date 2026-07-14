@@ -177,8 +177,10 @@ The primary Gradio tab uploads an existing image and runs the official
 4x PiD output beside the native-size VAE reconstruction. A second tab exposes
 the verified Z-Image-Turbo Q6_K → PiD text-generation workflow. Modern Apple silicon
 uses MPS + BF16 automatically, keeps every model component resident during each
-request, and enables Metal fast-math kernels. Each request runs in an isolated
-subprocess so accelerator memory is released when generation finishes.
+request, and enables Metal fast-math kernels. PiD outputs above 1024 pixels per
+side use overlapping MPS tiles, preserving the requested full resolution while
+keeping each attention buffer within Metal's practical limit. Each request runs
+in an isolated subprocess so accelerator memory is released when generation finishes.
 
 ```bash
 uv sync --frozen
