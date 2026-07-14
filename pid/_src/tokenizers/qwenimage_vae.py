@@ -460,7 +460,8 @@ class QwenImageVAEInterface(VideoTokenizerInterface):
         self.model = QwenImageVAE2d(
             z_dim=kwargs.get("z_dim", 16),
             vae_pth=kwargs.get("vae_pth", _DEFAULT_LOCAL_CACHE),
-            dtype=torch.bfloat16,
+            dtype=kwargs.get("dtype", torch.bfloat16),
+            device=kwargs.get("device", "cuda"),
             is_amp=False,
         )
         self.chunk_duration = chunk_duration

@@ -50,7 +50,7 @@ import os
 
 import torch
 
-from pid._src.inference.cli_utils import parse_clean_args
+from pid._src.inference.cli_utils import maybe_init_distributed, parse_clean_args
 from pid._src.inference.decoder import add_noise, load_our_decoder, vae_decode
 from pid._src.inference.inference_utils import (
     AsyncUploader,
@@ -61,6 +61,7 @@ from pid._src.inference.inference_utils import (
     maybe_upload_video,
     save_image,
 )
+from pid._src.utils.device import make_generator, resolve_device, resolve_dtype
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -71,15 +72,22 @@ torch.enable_grad(False)
 def run_clean_demo(args):
     backbone_tag = args.backbone
     rank, world_size = get_rank_and_world_size()
+    device = resolve_device(args.device)
+    dtype = resolve_dtype(args.dtype, device)
+    maybe_init_distributed(world_size, rank, device)
     if world_size > 1:
-        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
+    args.device = device
+    args.torch_dtype = dtype
+    torch.set_float32_matmul_precision("high")
     is_rank0 = rank == 0
 
     tag = build_tag(args, backbone_tag)
     if is_rank0:
         logger.info(
             f"Backbone(VAE): {backbone_tag}  input: native resolution (cropped to 16-multiple)  "
-            f"sigmas: {sorted(args.degrade_sigmas)}  scale: {args.scale}  pid_steps: {args.pid_inference_steps}"
+            f"sigmas: {sorted(args.degrade_sigmas)}  scale: {args.scale}  pid_steps: {args.pid_inference_steps}  "
+            f"device: {device}  dtype: {dtype}"
         )
         logger.info(f"Tag: {tag}")
 
@@ -132,7 +140,7 @@ def run_clean_demo(args):
         # The image is fed at its native resolution (cropped to a 16-multiple). dinov2 / siglip
         # resize internally to their own fixed native interface, so the same preprocessing works
         # for every backbone.
-        input_tensor = load_input_image(image_path).to(dtype=torch.bfloat16, device="cuda")
+        input_tensor = load_input_image(image_path).to(dtype=model.precision, device=model.device)
         clean_latent = model.encode_lq_latent(input_tensor)  # [1, C, zH, zW]
 
         # ---- Derive VAE-native pixel size from the latent grid times the tokenizer's
@@ -166,8 +174,8 @@ def run_clean_demo(args):
             sigma_label = f"sigma_{sigma:.3f}"
 
             # Per-σ deterministic noise generator (re-seeded so the same σ always gives the same noise)
-            gen = torch.Generator(device="cuda").manual_seed(args.seed + idx)
-            latent = add_noise(clean_latent.float(), float(sigma), gen, backbone_tag).to(dtype=torch.bfloat16)
+            gen = make_generator(device, args.seed + idx)
+            latent = add_noise(clean_latent.float(), float(sigma), gen, backbone_tag).to(dtype=model.precision)
 
             # VAE decode (baseline)
             with torch.no_grad():
@@ -176,8 +184,8 @@ def run_clean_demo(args):
             # Pixel decoder (ours). PiD conditions on LQ_latent + degrade_sigma + caption.
             data_batch = {
                 model.config.input_caption_key: [caption],
-                "LQ_latent": latent.to(dtype=torch.bfloat16, device="cuda"),
-                "degrade_sigma": torch.tensor([float(sigma)], device="cuda", dtype=torch.float32),
+                "LQ_latent": latent.to(dtype=model.precision, device=model.device),
+                "degrade_sigma": torch.tensor([float(sigma)], device=model.device, dtype=torch.float32),
             }
             samples_out = model.generate_samples_from_batch(
                 data_batch,

@@ -34,6 +34,11 @@ class _FakePipeline:
     def __init__(self):
         self.device = None
         self.offload_gpu_id = None
+        self.vae = SimpleNamespace(
+            config=SimpleNamespace(force_upcast=True),
+            dtype=None,
+            to=lambda *, dtype: setattr(self.vae, "dtype", dtype),
+        )
 
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
@@ -47,6 +52,7 @@ class _FakePipeline:
 
     def enable_model_cpu_offload(self, gpu_id):
         self.offload_gpu_id = gpu_id
+
 
 class GGUFLoadPipelineTest(unittest.TestCase):
     def setUp(self):
@@ -88,6 +94,20 @@ class GGUFLoadPipelineTest(unittest.TestCase):
 
         self.assertNotIn("transformer", _FakePipeline.load_kwargs)
         self.assertEqual(pipeline.device, "cpu")
+
+    def test_gguf_pipeline_moves_resident_weights_to_mps(self):
+        with tempfile.NamedTemporaryFile(suffix=".gguf") as gguf_file:
+            with mock.patch.object(pipeline_registry.importlib, "import_module", return_value=self.fake_diffusers):
+                pipeline, _ = pipeline_registry.load_pipeline(
+                    "zimage-turbo",
+                    device="mps",
+                    dtype=torch.float16,
+                    gguf_transformer_path=gguf_file.name,
+                )
+
+        self.assertEqual(pipeline.device, "mps")
+        self.assertEqual(pipeline.vae.dtype, torch.float32)
+        self.assertEqual(_FakeTransformer.load_kwargs["quantization_config"].compute_dtype, torch.float16)
 
     def test_gguf_pipeline_uses_selected_gpu_for_cpu_offload(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as gguf_file:

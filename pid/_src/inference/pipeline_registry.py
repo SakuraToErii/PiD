@@ -343,6 +343,7 @@ def load_pipeline(
     """
     cfg = get_config(name)
     model_id = model_id or cfg.default_model_id
+    device = torch.device(device)
 
     # e.g. "diffusers.FluxPipeline" -> module="diffusers", cls="FluxPipeline"
     module_path, cls_name = cfg.pipeline_class.rsplit(".", 1)
@@ -381,6 +382,8 @@ def load_pipeline(
     pipeline = PipelineClass.from_pretrained(model_id, **pipeline_kwargs)
     if cpu_offload and low_vram_offload:
         raise ValueError("Choose one pipeline offload strategy")
+    if (cpu_offload or low_vram_offload) and device.type != "cuda":
+        raise ValueError("Pipeline offload modes currently require CUDA")
     if low_vram_offload:
         gpu_id = torch.cuda.current_device()
         _enable_low_vram_pipeline_offload(pipeline, gpu_id)
@@ -393,7 +396,11 @@ def load_pipeline(
         pipeline.enable_model_cpu_offload(gpu_id=gpu_id)
         print(f"Pipeline loaded with model CPU offload (gpu_id={gpu_id}).")
     else:
-        pipeline = pipeline.to(device)
+        pipeline = pipeline.to(str(device))
+        vae = getattr(pipeline, "vae", None)
+        if device.type == "mps" and getattr(getattr(vae, "config", None), "force_upcast", False):
+            vae.to(dtype=torch.float32)
+            print("VAE kept in FP32 on MPS for force_upcast-compatible decoding.")
         print(f"Pipeline loaded on {device}.")
     return pipeline, cfg
 

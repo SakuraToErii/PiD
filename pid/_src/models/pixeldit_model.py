@@ -34,6 +34,7 @@ from pid._src.modules.ema import EMAConfig
 from pid._src.networks.flow_matching import FlowMatchingTrainer
 from pid._src.utils.context_parallel import broadcast as cp_broadcast
 from pid._src.utils.context_parallel import robust_broadcast
+from pid._src.utils.device import make_generator, randn_tensor
 
 try:
     from megatron.core import parallel_state
@@ -53,6 +54,8 @@ class PixelDiTModelConfig:
     # Network (lazy config -> PixDiT_T2I)
     net: Any = None
 
+    # Runtime backend. Inference entry points resolve "auto" before construction.
+    device: str = "cuda"
     # Precision: "bfloat16" uses autocast, net stays float32
     precision: str = "bfloat16"
     # Inference memory mode: keep PiD weights in the requested precision and
@@ -129,7 +132,7 @@ _TEXT_ENCODER_DICT = {
 }
 
 
-def _load_text_encoder(name: str, device: str = "cuda"):
+def _load_text_encoder(name: str, device: str = "cuda", dtype: torch.dtype = torch.bfloat16):
     """Load tokenizer and text encoder (decoder-only LM, extract decoder layers).
 
     Only rank 0 downloads from HuggingFace; other ranks wait behind a barrier
@@ -151,7 +154,7 @@ def _load_text_encoder(name: str, device: str = "cuda"):
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     tokenizer.padding_side = "right"
-    text_encoder = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16).get_decoder().to(device)
+    text_encoder = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype).get_decoder().to(device)
     text_encoder.eval()
     text_encoder.requires_grad_(False)
 
@@ -184,22 +187,24 @@ class PixelDiTModel(ImaginaireModel):
     def __init__(self, config: PixelDiTModelConfig):
         super().__init__()
         self.config = config
+        self.device = torch.device(config.device)
 
         # 1. Precision setup (same pattern as SSDDModel)
         _dtype_map = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
         requested_dtype = _dtype_map[config.precision]
         if requested_dtype != torch.float32:
-            self.autocast_dtype = requested_dtype
-            self.precision = requested_dtype if config.low_vram else torch.float32
+            use_native_low_precision = config.low_vram or self.device.type == "mps"
+            self.autocast_dtype = None if use_native_low_precision else requested_dtype
+            self.precision = requested_dtype if use_native_low_precision else torch.float32
         else:
             self.autocast_dtype = None
             self.precision = torch.float32
-        self.tensor_kwargs = {"device": "cuda", "dtype": self.precision}
+        self.tensor_kwargs = {"device": self.device, "dtype": self.precision}
 
         # 2. Build network
         with misc.timer("PixelDiTModel: build_net"):
             self.net = lazy_instantiate(config.net)
-            self.net = self.net.to(device="cuda", dtype=self.precision)
+            self.net = self.net.to(device=self.device, dtype=self.precision)
             self.net.requires_grad_(not config.low_vram)
             if hasattr(self.net, "init_weights"):
                 self.net.init_weights()
@@ -215,8 +220,12 @@ class PixelDiTModel(ImaginaireModel):
         # non-picklable HuggingFace objects). We use object.__setattr__ to bypass
         # nn.Module.__setattr__ which would register nn.Module subclasses as children.
         with misc.timer("PixelDiTModel: load_text_encoder"):
-            text_encoder_device = "cpu" if config.low_vram else "cuda"
-            _tokenizer, _text_encoder = _load_text_encoder(config.text_encoder_name, device=text_encoder_device)
+            text_encoder_device = torch.device("cpu") if config.low_vram else self.device
+            _tokenizer, _text_encoder = _load_text_encoder(
+                config.text_encoder_name,
+                device=str(text_encoder_device),
+                dtype=requested_dtype,
+            )
             object.__setattr__(self, "tokenizer", _tokenizer)
             object.__setattr__(self, "text_encoder", _text_encoder)
             # Pre-compute CHI prompt token count
@@ -240,7 +249,7 @@ class PixelDiTModel(ImaginaireModel):
         self.repa_loss = None
         if config.repa_config is not None:
             self.repa_loss = PixelDiTREPALoss(self.net, **config.repa_config)
-            self.repa_loss = self.repa_loss.to(device="cuda")
+            self.repa_loss = self.repa_loss.to(device=self.device)
 
         # 6. Conditioner (handles caption dropout for CFG training)
         self.conditioner = lazy_instantiate(config.conditioner)
@@ -257,12 +266,19 @@ class PixelDiTModel(ImaginaireModel):
         # 8. EMA
         if config.ema.enabled:
             self.net_ema = lazy_instantiate(config.net)
-            self.net_ema = self.net_ema.to(device="cuda", dtype=torch.float32)
+            self.net_ema = self.net_ema.to(device=self.device, dtype=torch.float32)
             self.net_ema.requires_grad_(False)
             self.net_ema_worker = FastEmaModelUpdater()
             s = config.ema.rate
             self.ema_exp_coefficient = np.roots([1, 7, 16 - s**-2, 12 - s**-2]).real.max()
             self.net_ema_worker.copy_to(src_model=self.net, tgt_model=self.net_ema)
+
+    def _autocast_context(self):
+        if self.autocast_dtype is None:
+            return nullcontext()
+        if not torch.amp.autocast_mode.is_autocast_available(self.device.type):
+            return nullcontext()
+        return torch.autocast(self.device.type, dtype=self.autocast_dtype)
 
     # =========================================================================
     # Text encoding
@@ -479,7 +495,7 @@ class PixelDiTModel(ImaginaireModel):
             noise = self._broadcast_tensor_for_cp(noise)
 
         # 4. Flow matching loss via FlowMatchingTrainer
-        autocast_ctx = torch.autocast("cuda", dtype=self.autocast_dtype) if self.autocast_dtype else nullcontext()
+        autocast_ctx = self._autocast_context()
 
         def _net_fn(x_t, t, **kwargs):
             # velocity mode: net predicts v = noise - x0; FM trainer expects x0 - noise → negate.
@@ -636,12 +652,17 @@ class PixelDiTModel(ImaginaireModel):
 
         # Sample initial noise. Under CP, every rank must step the same z so
         # the gathered samples agree — broadcast from CP rank 0 after the draw.
-        torch.manual_seed(seed)
-        z = torch.randn(B, 3, img_h, img_w, device="cuda")
+        generator = make_generator(self.device, seed)
+        z = randn_tensor(
+            (B, 3, img_h, img_w),
+            device=self.device,
+            dtype=self.precision,
+            generator=generator,
+        )
         if cp_group is not None and cp_group.size() > 1:
             z = self._broadcast_tensor_for_cp(z)
 
-        autocast_ctx = torch.autocast("cuda", dtype=self.autocast_dtype) if self.autocast_dtype else nullcontext()
+        autocast_ctx = self._autocast_context()
 
         with autocast_ctx:
             model_kwargs = dict(mask=emb_masks)

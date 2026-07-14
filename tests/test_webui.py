@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 from PIL import Image
 
 from pid._src.inference.webui import (
@@ -15,6 +16,7 @@ from pid._src.inference.webui import (
     locate_result_images,
     locate_super_resolution_images,
 )
+from pid._src.utils.device import resolve_dtype
 
 
 def _config(tmp_path: Path) -> WebUIConfig:
@@ -42,8 +44,20 @@ def test_build_inference_command_preserves_prompt_as_one_argument(tmp_path: Path
     assert command[1:4] == ["-m", "pid._src.inference.from_ldm", "--backbone"]
     assert command[command.index("--prompt") + 1] == settings.prompt
     assert command[command.index("--resolution") + 1] == "1024"
-    assert "--low_vram" in command
+    assert command[command.index("--device") + 1] == "auto"
+    assert command[command.index("--dtype") + 1] == "auto"
+    assert "--low_vram" not in command
     assert "--gguf_transformer_path" in command
+
+
+def test_auto_dtype_uses_bf16_on_modern_mps(monkeypatch) -> None:
+    monkeypatch.setattr(torch.backends.mps, "is_macos_or_newer", lambda *_: True)
+    assert resolve_dtype("auto", torch.device("mps")) is torch.bfloat16
+
+
+def test_auto_dtype_uses_fp16_on_legacy_mps(monkeypatch) -> None:
+    monkeypatch.setattr(torch.backends.mps, "is_macos_or_newer", lambda *_: False)
+    assert resolve_dtype("auto", torch.device("mps")) is torch.float16
 
 
 @pytest.mark.parametrize("resolution", [511, 513, 4100])
@@ -81,7 +95,7 @@ def test_locate_result_images_requires_pid_output(tmp_path: Path) -> None:
         locate_result_images(tmp_path)
 
 
-def test_build_super_resolution_command_uses_from_clean_and_low_vram(tmp_path: Path) -> None:
+def test_build_super_resolution_command_uses_from_clean_and_resident_model(tmp_path: Path) -> None:
     input_image = tmp_path / "source.png"
     Image.new("RGB", (64, 48)).save(input_image)
     settings = SuperResolutionSettings(
@@ -97,7 +111,8 @@ def test_build_super_resolution_command_uses_from_clean_and_low_vram(tmp_path: P
     assert command[command.index("--input_path") + 1] == str(input_image)
     assert command[command.index("--prompt") + 1] == settings.prompt
     assert command[command.index("--degrade_sigmas") + 1] == "0.0"
-    assert "--low_vram" in command
+    assert command[command.index("--device") + 1] == "auto"
+    assert "--low_vram" not in command
     assert settings.geometry() == (64, 48, 256, 192)
 
 

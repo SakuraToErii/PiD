@@ -64,10 +64,12 @@ def parse_resolution(s: str) -> tuple[int, int]:
     raise argparse.ArgumentTypeError(f"--resolution must be 'N' or 'W,H', got {s!r}")
 
 
-def maybe_init_distributed(world_size: int, rank: int):
+def maybe_init_distributed(world_size: int, rank: int, device: torch.device):
     if world_size > 1:
         import torch.distributed as dist
 
+        if device.type != "cuda":
+            raise RuntimeError("Multi-process inference requires CUDA")
         device = torch.device("cuda", rank)
         torch.cuda.set_device(device)
         if not dist.is_initialized():
@@ -129,6 +131,18 @@ def _add_common_decoder_args(parser: argparse.ArgumentParser, default_output_sub
         "output resolution (first call is slow). Standard SR path only (no context-parallel / "
         "encoder-decoder).",
     )
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cuda", "mps", "cpu"],
+        default="auto",
+        help="Inference backend. auto selects CUDA, then Apple MPS, then CPU.",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=["auto", "bf16", "fp16", "fp32"],
+        default="auto",
+        help="Compute dtype. auto selects BF16 on CUDA and modern MPS, with FP16 for older MPS and FP32 on CPU.",
+    )
 
     # Output / S3 (common)
     parser.add_argument(
@@ -186,14 +200,6 @@ def build_ldm_parser(backbone: str) -> argparse.ArgumentParser:
 
     _add_common_decoder_args(parser, default_output_subdir="official_demo")
     parser.add_argument("--group_name", type=str, default="official_demo", help="S3 group name")
-
-    parser.add_argument(
-        "--dtype",
-        type=str,
-        choices=["bf16", "fp32"],
-        default="bf16",
-        help="Backbone dtype",
-    )
 
     # Step capture (intermediate xt) — common to all backbones; range validated per-flow.
     parser.add_argument(

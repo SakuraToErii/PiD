@@ -66,7 +66,7 @@ class SigmaAwarePerTokenGate(nn.Module):
     ) -> torch.Tensor:
         assert sigma is not None, "SigmaAwarePerTokenGate requires degrade_sigma input"
         content_logit = self.content_proj(torch.cat([x, lq], dim=-1))  # (B, N, 1)
-        sigma_offset = -self.log_alpha.exp() * sigma.float().view(-1, 1, 1)  # (B, 1, 1)
+        sigma_offset = (-self.log_alpha.float().exp() * sigma.float().view(-1, 1, 1)).to(content_logit.dtype)
         return torch.sigmoid(content_logit + sigma_offset)  # (B, N, 1)
 
     def forward(self, x: torch.Tensor, lq: torch.Tensor, sigma: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -95,7 +95,7 @@ class SigmaAwarePerTokenAndDimGate(nn.Module):
     ) -> torch.Tensor:
         assert sigma is not None, "SigmaAwarePerTokenAndDimGate requires degrade_sigma input"
         content_logit = self.content_proj(torch.cat([x, lq], dim=-1))  # (B, N, D)
-        sigma_offset = -self.log_alpha.exp() * sigma.float().view(-1, 1, 1)  # (B, 1, 1)
+        sigma_offset = (-self.log_alpha.float().exp() * sigma.float().view(-1, 1, 1)).to(content_logit.dtype)
         return torch.sigmoid(content_logit + sigma_offset)  # (B, N, D)
 
     def forward(self, x: torch.Tensor, lq: torch.Tensor, sigma: Optional[torch.Tensor] = None) -> torch.Tensor:

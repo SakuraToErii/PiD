@@ -44,7 +44,7 @@ space and produces a super-resolved image in one pass.
 ## Installation
 
 > [!TIP]
-> **Quick Start** — if your existing Python environment already has PyTorch (with CUDA), `transformers>=4.57.x`, and `diffusers>=0.37`, you can use it directly. Just install the small set of utility dependencies the inference code imports eagerly, and you're ready to run the diffusers backbones (`flux`/`flux2`/`flux2-klein-4b`/`flux2-klein-9b`/`sd3`/`zimage`/`zimage-turbo`):
+> **Quick Start** — if your existing Python environment already has PyTorch with CUDA or Apple MPS, `transformers>=4.57.x`, and `diffusers>=0.37`, you can use it directly. Just install the small set of utility dependencies the inference code imports eagerly, and you're ready to run the diffusers backbones (`flux`/`flux2`/`flux2-klein-4b`/`flux2-klein-9b`/`sd3`/`zimage`/`zimage-turbo`):
 >
 > ```bash
 > pip install hydra-core omegaconf pyyaml \
@@ -54,7 +54,7 @@ space and produces a super-resolved image in one pass.
 > ```
 >
 > Run commands from the repository root with `PYTHONPATH=.`.
-> To validate the environment, run `PYTHONPATH=. python verify_env.py`. If you see `[PASS] Environment OK — all required imports and CUDA checks passed.`, the environment is ready to use.
+> To validate the environment, run `PYTHONPATH=. python verify_env.py`.
 
 
 If you want to create a new inference environment, `uv` is fast and easy to use.
@@ -127,18 +127,20 @@ The diffusers backbones `flux`, `flux2`, `flux2-klein-4b`, `flux2-klein-9b`,
 `sd3`, `qwenimage`, `qwenimage-2512`, `zimage`, and `zimage-turbo` accept a
 single-file GGUF transformer through `--gguf_transformer_path`. The VAE, text
 encoder, tokenizer, and scheduler continue to load from `--backbone_model_id`
-or the registry default. `--dtype bf16` also sets the GGUF compute dtype.
+or the registry default. `--dtype auto` selects BF16 on CUDA and modern MPS,
+uses FP16 on older MPS, and also sets the GGUF compute dtype.
 
-Z-Image-Turbo Q4_K_M example:
+Z-Image-Turbo Q6_K example:
 
 ```bash
-hf download unsloth/Z-Image-Turbo-GGUF z-image-turbo-Q4_K_M.gguf \
+hf download unsloth/Z-Image-Turbo-GGUF z-image-turbo-Q6_K.gguf \
     --local-dir models/z-image-turbo-gguf
 
+PYTORCH_MPS_FAST_MATH=1 PYTORCH_MPS_PREFER_METAL=1 \
 PYTHONPATH=. python -m pid._src.inference.from_ldm \
     --backbone zimage-turbo \
-    --gguf_transformer_path models/z-image-turbo-gguf/z-image-turbo-Q4_K_M.gguf \
-    --low_vram \
+    --gguf_transformer_path models/z-image-turbo-gguf/z-image-turbo-Q6_K.gguf \
+    --device mps --dtype auto \
     --prompt "A cinematic portrait with a clearly printed Chinese shop sign" \
     --pid_ckpt_type 2kto4k_v1pt5 \
     --resolution 2048 \
@@ -149,6 +151,14 @@ GGUF quantizes the diffusion transformer. Disk usage also includes the base
 model's text encoder, VAE, tokenizer, and scheduler plus the selected PiD
 checkpoint.
 
+On MPS, Diffusers keeps GGUF weights quantized in memory and dynamically
+dequantizes them to the selected compute dtype during each module forward.
+Q6_K is a strong quality/size choice for this PyTorch pipeline. BF16/FP16
+safetensors maximize MPS throughput when the full model fits in unified memory.
+Native MLX runtimes such as MFLUX provide a separate 4-bit/8-bit path optimized
+for Apple silicon.
+
+Default execution keeps all components resident on the selected accelerator.
 `--low_vram` targets 8GB-class GPUs. It uses layer-level text-encoder offload
 and component-level GGUF Transformer/VAE offload, stores captured latents and
 VAE previews on CPU, releases the backbone, and then loads the PiD network in
@@ -165,9 +175,10 @@ smaller value such as 64 is useful for short-prompt, low-memory smoke tests.
 The primary Gradio tab uploads an existing image and runs the official
 `from_clean` path: Flux VAE encode → PiD 1.5 4x super-resolution. It shows the
 4x PiD output beside the native-size VAE reconstruction. A second tab exposes
-the verified Z-Image-Turbo Q4_K_M → PiD text-generation workflow. Each request
-runs in an isolated subprocess so CUDA memory is fully released when generation
-finishes.
+the verified Z-Image-Turbo Q6_K → PiD text-generation workflow. Modern Apple silicon
+uses MPS + BF16 automatically, keeps every model component resident during each
+request, and enables Metal fast-math kernels. Each request runs in an isolated
+subprocess so accelerator memory is released when generation finishes.
 
 ```bash
 uv sync --frozen

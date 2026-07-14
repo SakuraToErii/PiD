@@ -147,13 +147,15 @@ def main():
         if not ok:
             optional_failures.append((mod, err))
 
-    section("torch + CUDA runtime")
+    section("torch accelerator runtime")
     try:
         import torch
 
         print(f"  torch:                {torch.__version__}")
         cuda_ok = torch.cuda.is_available()
+        mps_ok = torch.backends.mps.is_available()
         print(f"  torch.cuda.is_available(): {cuda_ok}")
+        print(f"  torch.backends.mps.is_available(): {mps_ok}")
         if cuda_ok:
             print(f"  torch.version.cuda:   {torch.version.cuda}")
             print(f"  device count:         {torch.cuda.device_count()}")
@@ -161,11 +163,21 @@ def main():
             t = torch.zeros(1, device="cuda")
             _ = (t + 1).cpu()
             print(f"  [PASS] cuda kernel + d2h copy")
+        elif mps_ok:
+            import torch.nn.functional as F
+
+            mps_dtype = torch.bfloat16 if torch.backends.mps.is_macos_or_newer(14, 0) else torch.float16
+            q = torch.randn((1, 2, 8, 16), device="mps", dtype=mps_dtype)
+            out = F.scaled_dot_product_attention(q, q, q)
+            _ = (out @ out.transpose(-1, -2)).cpu()
+            torch.mps.synchronize()
+            print(f"  [PASS] mps {mps_dtype} attention + matmul + device-to-host copy")
         else:
-            print(f"  [FAIL] torch.cuda.is_available() returned False")
-            failures.append(("torch.cuda", "torch.cuda.is_available() returned False"))
+            t = torch.zeros(1)
+            _ = t + 1
+            print("  [PASS] CPU runtime")
     except Exception:
-        failures.append(("torch.cuda", traceback.format_exc()))
+        failures.append(("torch accelerator", traceback.format_exc()))
 
     print()
     if failures:
@@ -177,7 +189,7 @@ def main():
             print()
         sys.exit(1)
 
-    print("[PASS] Environment OK — all required imports and CUDA checks passed.")
+    print("[PASS] Environment OK — all required imports and accelerator checks passed.")
     if optional_failures:
         print(
             f"  ({len(optional_failures)} optional dinov2/siglip module(s) skipped — "

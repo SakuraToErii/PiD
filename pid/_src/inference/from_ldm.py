@@ -95,6 +95,7 @@ from pid._src.inference.pipeline_registry import (
     release_low_vram_pipeline,
 )
 from pid._src.inference.step_capture import XtCaptureCallback
+from pid._src.utils.device import empty_device_cache, make_generator, resolve_device, resolve_dtype
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -106,7 +107,14 @@ def run_ldm_demo(args):
     """Diffusers-backbone demo flow (flux / flux2 / flux2-klein* / sd3 / sdxl / qwenimage* / zimage*)."""
     backbone = args.backbone
     rank, world_size = get_rank_and_world_size()
-    maybe_init_distributed(world_size, rank)
+    device = resolve_device(args.device)
+    dtype = resolve_dtype(args.dtype, device)
+    maybe_init_distributed(world_size, rank, device)
+    if world_size > 1:
+        device = torch.device("cuda", rank)
+    args.device = device
+    args.torch_dtype = dtype
+    torch.set_float32_matmul_precision("high")
     is_rank0 = rank == 0
 
     # ---- Resolve backbone defaults ----
@@ -123,8 +131,6 @@ def run_ldm_demo(args):
     H, W = H_out // args.scale, W_out // args.scale
     ldm_inference_steps = args.ldm_inference_steps or pipe_cfg_default.default_num_inference_steps
     guidance_scale = args.guidance_scale if args.guidance_scale is not None else pipe_cfg_default.default_guidance_scale
-    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
-
     # Validate xt step indices against the resolved ldm_inference_steps.
     save_xt_set = set(args.save_xt_steps) if args.save_xt_steps else set()
     for k in save_xt_set:
@@ -137,7 +143,8 @@ def run_ldm_demo(args):
     if is_rank0:
         logger.info(
             f"Backbone: {backbone}  output(H={H_out}, W={W_out})  ldm(H={H}, W={W})  "
-            f"ldm_steps: {ldm_inference_steps}  guidance: {guidance_scale}  pid_steps: {args.pid_inference_steps}"
+            f"ldm_steps: {ldm_inference_steps}  guidance: {guidance_scale}  pid_steps: {args.pid_inference_steps}  "
+            f"device: {device}  dtype: {dtype}"
         )
         logger.info(f"Tag: {tag}")
         logger.info(f"#Prompts: {len(prompts)}  save_xt_steps: {sorted(save_xt_set)}  scale: {args.scale}")
@@ -158,6 +165,7 @@ def run_ldm_demo(args):
                     backbone,
                     args.backbone_model_id,
                     dtype=dtype,
+                    device=device,
                     cpu_offload=args.cpu_offload,
                     low_vram_offload=args.low_vram,
                     gguf_transformer_path=args.gguf_transformer_path,
@@ -169,6 +177,7 @@ def run_ldm_demo(args):
             backbone,
             args.backbone_model_id,
             dtype=dtype,
+            device=device,
             cpu_offload=args.cpu_offload,
             low_vram_offload=args.low_vram,
             gguf_transformer_path=args.gguf_transformer_path,
@@ -195,7 +204,7 @@ def run_ldm_demo(args):
     for prompt_idx, prompt in indexed_prompts:
         seed = args.seed + prompt_idx
         sample_id = f"{prompt_idx:08d}"
-        generator = torch.Generator(device="cuda").manual_seed(seed)
+        generator = make_generator(device, seed)
 
         xt_cb = XtCaptureCallback(save_xt_set, pipe_cfg) if save_xt_set else None
 
@@ -225,8 +234,10 @@ def run_ldm_demo(args):
             pipeline, pipe_cfg, xt_cb, final_latent, H, W, dtype, ldm_inference_steps
         ):
             # VAE decode (baseline) — returns (1, 3, H, W) in [0, 1]
+            logger.info(f"[{prompt_idx}/{step_label}] Decoding baseline VAE on {latent.device} ...")
             with torch.no_grad():
                 vae_img_01 = decode_with_pipeline_vae(pipeline, latent, pipe_cfg)
+            logger.info(f"[{prompt_idx}/{step_label}] Baseline VAE decode complete.")
             if args.low_vram:
                 offload_low_vram_pipeline_component(pipeline, "vae")
 
@@ -252,6 +263,7 @@ def run_ldm_demo(args):
                     )
                 )
             else:
+                logger.info(f"[{prompt_idx}/{step_label}] Running PiD decoder on {model.device} ...")
                 run_ours_and_save_step(
                     model=model,
                     latent=latent,
@@ -269,7 +281,7 @@ def run_ldm_demo(args):
             pipeline.maybe_free_model_hooks()
         del pipeline
         gc.collect()
-        torch.cuda.empty_cache()
+        empty_device_cache(device)
 
         model = load_our_decoder(args, experiment_opts, is_rank0)
         for step_kwargs, latent_cpu, baseline_u8 in deferred_steps:

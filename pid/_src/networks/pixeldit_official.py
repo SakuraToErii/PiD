@@ -38,8 +38,9 @@ def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False, extra_tokens=
     """
     height = int(grid_size)
     width = height if width is None else int(width)
-    grid_h = torch.arange(height, dtype=torch.float64, device=device)
-    grid_w = torch.arange(width, dtype=torch.float64, device=device)
+    pos_dtype = torch.float32 if torch.device(device or "cpu").type == "mps" else torch.float64
+    grid_h = torch.arange(height, dtype=pos_dtype, device=device)
+    grid_w = torch.arange(width, dtype=pos_dtype, device=device)
     grid_x, grid_y = torch.meshgrid(grid_w, grid_h, indexing="xy")
     pos_embed = torch.cat(
         [
@@ -55,7 +56,8 @@ def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False, extra_tokens=
 
 def get_2d_sincos_pos_embed_from_grid(embed_dim, grid, device=None):
     assert embed_dim % 2 == 0
-    grid = torch.as_tensor(grid, dtype=torch.float64, device=device)
+    pos_dtype = torch.float32 if torch.device(device or "cpu").type == "mps" else torch.float64
+    grid = torch.as_tensor(grid, dtype=pos_dtype, device=device)
 
     emb_h = get_1d_sincos_pos_embed_from_grid(embed_dim // 2, grid[0], device=device)  # (H*W, D/2)
     emb_w = get_1d_sincos_pos_embed_from_grid(embed_dim // 2, grid[1], device=device)  # (H*W, D/2)
@@ -67,9 +69,10 @@ def get_2d_sincos_pos_embed_from_grid(embed_dim, grid, device=None):
 def get_1d_sincos_pos_embed_from_grid(embed_dim, pos, device=None):
     """1D sin/cos positional embedding. Returns [M, embed_dim]."""
     assert embed_dim % 2 == 0
-    pos = torch.as_tensor(pos, dtype=torch.float64, device=device).reshape(-1)
+    pos_dtype = torch.float32 if torch.device(device or "cpu").type == "mps" else torch.float64
+    pos = torch.as_tensor(pos, dtype=pos_dtype, device=device).reshape(-1)
     half = embed_dim // 2
-    omega = 1.0 / (10000 ** (torch.arange(half, dtype=torch.float64, device=pos.device) / half))
+    omega = 1.0 / (10000 ** (torch.arange(half, dtype=pos_dtype, device=pos.device) / half))
 
     out = pos.unsqueeze(1) * omega.unsqueeze(0)  # (M, D/2)
 

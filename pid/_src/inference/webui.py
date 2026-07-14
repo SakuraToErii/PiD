@@ -5,8 +5,8 @@
 
 The primary workflow wraps ``from_clean`` for uploaded-image 4x super-resolution.
 The secondary workflow wraps ``from_ldm`` for Z-Image-Turbo GGUF generation.
-Every request runs in its own subprocess, giving the 8GB low-VRAM path a clean
-CUDA allocator and releasing all model memory after each request.
+Every request runs in its own subprocess, isolating accelerator state and
+releasing model memory after each request.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from pid._src.inference.checkpoint_registry import get_pid_checkpoint
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BASE_MODEL = Path("models/Z-Image-Turbo-base")
-DEFAULT_GGUF_MODEL = Path("models/z-image-turbo-gguf/z-image-turbo-Q4_K_M.gguf")
+DEFAULT_GGUF_MODEL = Path("models/z-image-turbo-gguf/z-image-turbo-Q6_K.gguf")
 DEFAULT_OUTPUT_ROOT = Path("results/webui")
 ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 WEB_CSS = """
@@ -52,6 +52,7 @@ class WebUIConfig:
     gguf_model: Path
     output_root: Path
     pid_checkpoint_type: str = "2kto4k_v1pt5"
+    device: str = "auto"
 
     def validate(self) -> None:
         model_index = self.backbone_model / "model_index.json"
@@ -152,7 +153,10 @@ def build_inference_command(config: WebUIConfig, settings: GenerationSettings, r
         str(config.backbone_model),
         "--gguf_transformer_path",
         str(config.gguf_model),
-        "--low_vram",
+        "--device",
+        config.device,
+        "--dtype",
+        "auto",
         "--max_sequence_length",
         str(settings.max_sequence_length),
         "--prompt",
@@ -193,7 +197,10 @@ def build_super_resolution_command(
         "0.0",
         "--pid_ckpt_type",
         config.pid_checkpoint_type,
-        "--low_vram",
+        "--device",
+        config.device,
+        "--dtype",
+        "auto",
         "--pid_inference_steps",
         str(settings.pid_steps),
         "--seed",
@@ -244,7 +251,7 @@ def _clean_log_line(line: str) -> str:
 
 
 class InferenceRunner:
-    """Own the single GPU subprocess used by the web interface."""
+    """Own the single accelerator subprocess used by the web interface."""
 
     def __init__(self, config: WebUIConfig):
         self.config = config
@@ -279,9 +286,9 @@ class InferenceRunner:
     def stop(self) -> str:
         process = self._get_active()
         if process is None or process.poll() is not None:
-            return "当前 GPU 队列为空。"
+            return "当前推理队列为空。"
         self._terminate(process)
-        return "⏹️ 已停止当前生成任务，CUDA 显存正在释放。"
+        return "⏹️ 已停止当前生成任务，模型内存正在释放。"
 
     def _new_run_dir(self, workflow: str) -> Path:
         run_name = datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{uuid.uuid4().hex[:8]}"
@@ -312,8 +319,12 @@ class InferenceRunner:
             part for part in (str(self.config.repo_root), env.get("PYTHONPATH", "")) if part
         )
         env.setdefault("HF_HUB_OFFLINE", "1")
+        env.setdefault("HF_ENABLE_PARALLEL_LOADING", "true")
         env.setdefault("TOKENIZERS_PARALLELISM", "false")
         env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+        env.setdefault("PYTORCH_MPS_FAST_MATH", "1")
+        env.setdefault("PYTORCH_MPS_PREFER_METAL", "1")
+        env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
         process: subprocess.Popen[str] | None = None
         try:
@@ -429,7 +440,7 @@ class InferenceRunner:
         yield from self._stream_command(
             command,
             run_dir,
-            "⏳ 正在加载 Z-Image-Turbo Q4_K_M…",
+            "⏳ 正在加载 Z-Image-Turbo Q6_K…",
             locate_result_images,
         )
 
@@ -443,7 +454,7 @@ def build_app(config: WebUIConfig):
             gr.Markdown(
                 """
                 # PiD 1.5 · 本地超分工作台
-                上传原图后，PiD 通过 Flux VAE latent 直接生成 4× 分辨率图像。RTX 4060 8GB 模式采用 BF16 与 CPU 文本编码器。
+                上传原图后，PiD 通过 Flux VAE latent 直接生成 4× 分辨率图像。现代 macOS 自动使用 MPS + BF16，模型组件常驻统一内存。
                 """,
                 elem_classes=["pid-title"],
             )
@@ -584,6 +595,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backbone-model", default=str(DEFAULT_BASE_MODEL), help="Z-Image-Turbo base component directory")
     parser.add_argument("--gguf-model", default=str(DEFAULT_GGUF_MODEL), help="Z-Image-Turbo GGUF transformer file")
     parser.add_argument("--output-root", default=str(DEFAULT_OUTPUT_ROOT), help="Web UI result directory")
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cuda", "mps", "cpu"],
+        default="auto",
+        help="Inference backend (default: auto)",
+    )
     return parser
 
 
@@ -597,6 +614,7 @@ def main() -> None:
         backbone_model=_resolve_path(args.backbone_model, repo_root),
         gguf_model=_resolve_path(args.gguf_model, repo_root),
         output_root=_resolve_path(args.output_root, repo_root),
+        device=args.device,
     )
     config.validate()
     demo = build_app(config)

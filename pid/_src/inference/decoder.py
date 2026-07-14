@@ -32,6 +32,7 @@ import torch
 from pid._src.inference.inference_utils import AsyncUploader, maybe_upload_video, save_image
 from pid._src.inference.pipeline_registry import extract_latent
 from pid._src.inference.step_capture import XtCaptureCallback
+from pid._src.utils.device import randn_tensor
 from pid._src.utils.model_loader import load_model_from_checkpoint
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,8 @@ def load_our_decoder(args, experiment_opts: list, is_rank0: bool):
         strict=False,
         load_ema_to_reg=args.load_ema_to_reg,
         low_vram=getattr(args, "low_vram", False),
+        device=args.device,
+        dtype=args.torch_dtype,
     )
     model.eval()
     if getattr(args, "compile", False):
@@ -67,7 +70,7 @@ def capture_steps(
     dtype: torch.dtype,
     ldm_inference_steps: int,
 ):
-    """Yield (step_label, latent_unpacked_on_cuda, sigma) for each captured step.
+    """Yield (step_label, latent on the inference backend, sigma) for each captured step.
 
     - Intermediate xt at user K (sorted ascending): label = f"{K:02d}xt", sigma from callback.
     - Final clean x0: label = "x0", sigma ≈ 0 (sigmas[-1] from scheduler).
@@ -77,7 +80,7 @@ def capture_steps(
     if xt_callback is not None:
         for K in sorted(xt_callback.captured.keys()):
             xt_packed_cpu, sigma = xt_callback.captured[K]
-            xt_packed = xt_packed_cpu.to(device="cuda", dtype=dtype)
+            xt_packed = xt_packed_cpu.to(device=final_latent.device, dtype=dtype)
             xt_latent = extract_latent(pipeline, SimpleNamespace(images=xt_packed), pipe_cfg, H, W)
             yield f"{K:02d}xt", xt_latent, sigma
 
@@ -116,8 +119,8 @@ def run_ours_and_save_step(
 
     data_batch = {
         model.config.input_caption_key: [caption],
-        "LQ_latent": latent.to(dtype=torch.bfloat16, device="cuda"),
-        "degrade_sigma": torch.tensor([sigma], device="cuda", dtype=torch.float32),
+        "LQ_latent": latent.to(dtype=model.precision, device=model.device),
+        "degrade_sigma": torch.tensor([sigma], device=model.device, dtype=torch.float32),
     }
 
     lq_h, lq_w = baseline_01.shape[-2], baseline_01.shape[-1]
@@ -179,11 +182,11 @@ def add_noise(
     """
     if sigma <= 0.0:
         return clean_latent
-    noise = torch.randn(
+    noise = randn_tensor(
         clean_latent.shape,
-        generator=generator,
         device=clean_latent.device,
         dtype=clean_latent.dtype,
+        generator=generator,
     )
     if backbone_tag == "sdxl":
         mean_coef = float((max(0.0, 1.0 - sigma * sigma)) ** 0.5)
