@@ -74,6 +74,7 @@ dmypy.json
 data/
 checkpoints/
 checkpoints_deprecated/
+/models/
 outputs/
 logs/
 wandb/

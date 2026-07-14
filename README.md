@@ -50,7 +50,7 @@ space and produces a super-resolved image in one pass.
 > pip install hydra-core omegaconf pyyaml \
 >     attrs einops loguru termcolor fvcore iopath wandb \
 >     imageio opencv-python-headless pandas \
->     safetensors sentencepiece boto3 botocore
+>     safetensors sentencepiece gguf boto3 botocore
 > ```
 >
 > Run commands from the repository root with `PYTHONPATH=.`.
@@ -120,6 +120,67 @@ For the exact checkpoint path behind each `(backbone, --pid_ckpt_type)`, see [do
 Runs the chosen `--backbone` on a prompt, captures the intermediate `x_t` at user-specified denoising steps (early LDM
 termination) and the final clean `x_0`, then decodes each captured latent with both the
 native VAE / RAE decoder (baseline) and PiD.
+
+#### GGUF transformer loading
+
+The diffusers backbones `flux`, `flux2`, `flux2-klein-4b`, `flux2-klein-9b`,
+`sd3`, `qwenimage`, `qwenimage-2512`, `zimage`, and `zimage-turbo` accept a
+single-file GGUF transformer through `--gguf_transformer_path`. The VAE, text
+encoder, tokenizer, and scheduler continue to load from `--backbone_model_id`
+or the registry default. `--dtype bf16` also sets the GGUF compute dtype.
+
+Z-Image-Turbo Q4_K_M example:
+
+```bash
+hf download unsloth/Z-Image-Turbo-GGUF z-image-turbo-Q4_K_M.gguf \
+    --local-dir models/z-image-turbo-gguf
+
+PYTHONPATH=. python -m pid._src.inference.from_ldm \
+    --backbone zimage-turbo \
+    --gguf_transformer_path models/z-image-turbo-gguf/z-image-turbo-Q4_K_M.gguf \
+    --low_vram \
+    --prompt "A cinematic portrait with a clearly printed Chinese shop sign" \
+    --pid_ckpt_type 2kto4k_v1pt5 \
+    --resolution 2048 \
+    --output_dir ./results/official_demo/zimage_turbo_gguf
+```
+
+GGUF quantizes the diffusion transformer. Disk usage also includes the base
+model's text encoder, VAE, tokenizer, and scheduler plus the selected PiD
+checkpoint.
+
+`--low_vram` targets 8GB-class GPUs. It uses layer-level text-encoder offload
+and component-level GGUF Transformer/VAE offload, stores captured latents and
+VAE previews on CPU, releases the backbone, and then loads the PiD network in
+BF16 with its frozen Gemma text
+encoder on CPU. Close memory-heavy applications before a run; this mode uses
+system RAM to trade throughput for GPU capacity.
+
+`--max_sequence_length` optionally overrides the backbone prompt-token limit.
+Omitting it preserves each registry default (512 tokens for Z-Image-Turbo); a
+smaller value such as 64 is useful for short-prompt, low-memory smoke tests.
+
+#### Local web interface
+
+The primary Gradio tab uploads an existing image and runs the official
+`from_clean` path: Flux VAE encode → PiD 1.5 4x super-resolution. It shows the
+4x PiD output beside the native-size VAE reconstruction. A second tab exposes
+the verified Z-Image-Turbo Q4_K_M → PiD text-generation workflow. Each request
+runs in an isolated subprocess so CUDA memory is fully released when generation
+finishes.
+
+```bash
+uv sync --frozen
+uv run pid-web
+```
+
+Open <http://127.0.0.1:7860>. Results are retained under `results/webui/`.
+The server listens on localhost by default. For trusted LAN access, launch it
+with `uv run pid-web --host 0.0.0.0`.
+
+Uploaded-image super-resolution uses a clean latent (`degrade_sigma=0`), four
+PiD steps, a 4x scale, and the `2kto4k_v1pt5` checkpoint by default. The input
+is center-cropped to multiples of 16 before encoding, matching `from_clean`.
 
 #### Example 1 — Single-GPU, single prompt (Flux, default `2k` decoder)
 Generating a 2048px image with Flux + PiD decode. Decoding latent from 24 and 28 (full) LDM steps.

@@ -55,6 +55,9 @@ class PixelDiTModelConfig:
 
     # Precision: "bfloat16" uses autocast, net stays float32
     precision: str = "bfloat16"
+    # Inference memory mode: keep PiD weights in the requested precision and
+    # execute the frozen text encoder on CPU.
+    low_vram: bool = False
 
     # Data keys
     input_data_key: str = "image"
@@ -187,7 +190,7 @@ class PixelDiTModel(ImaginaireModel):
         requested_dtype = _dtype_map[config.precision]
         if requested_dtype != torch.float32:
             self.autocast_dtype = requested_dtype
-            self.precision = torch.float32
+            self.precision = requested_dtype if config.low_vram else torch.float32
         else:
             self.autocast_dtype = None
             self.precision = torch.float32
@@ -196,8 +199,8 @@ class PixelDiTModel(ImaginaireModel):
         # 2. Build network
         with misc.timer("PixelDiTModel: build_net"):
             self.net = lazy_instantiate(config.net)
-            self.net = self.net.to(device="cuda", dtype=torch.float32)
-            self.net.requires_grad_(True)
+            self.net = self.net.to(device="cuda", dtype=self.precision)
+            self.net.requires_grad_(not config.low_vram)
             if hasattr(self.net, "init_weights"):
                 self.net.init_weights()
             if getattr(self.net, "patch_blocks", None):
@@ -212,7 +215,8 @@ class PixelDiTModel(ImaginaireModel):
         # non-picklable HuggingFace objects). We use object.__setattr__ to bypass
         # nn.Module.__setattr__ which would register nn.Module subclasses as children.
         with misc.timer("PixelDiTModel: load_text_encoder"):
-            _tokenizer, _text_encoder = _load_text_encoder(config.text_encoder_name, device="cuda")
+            text_encoder_device = "cpu" if config.low_vram else "cuda"
+            _tokenizer, _text_encoder = _load_text_encoder(config.text_encoder_name, device=text_encoder_device)
             object.__setattr__(self, "tokenizer", _tokenizer)
             object.__setattr__(self, "text_encoder", _text_encoder)
             # Pre-compute CHI prompt token count
@@ -286,7 +290,7 @@ class PixelDiTModel(ImaginaireModel):
             padding="max_length",
             truncation=True,
             return_tensors="pt",
-        ).to("cuda")
+        ).to(next(self.text_encoder.parameters()).device)
 
         caption_embs = self.text_encoder(caption_token.input_ids, caption_token.attention_mask)[
             0

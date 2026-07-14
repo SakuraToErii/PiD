@@ -69,6 +69,9 @@ class DiffusionPipelineConfig:
     # Affine normalization (Flux1/SDXL/SD3). Set both to 0 for BN-based (Flux2).
     vae_scale_factor: float  # diffusers VAE scaling
     vae_shift_factor: float  # diffusers VAE shift (0 if none)
+    # Diffusers component class used to inject a single-file GGUF transformer.
+    # SDXL uses a UNet and leaves this unset.
+    transformer_class: Optional[str] = None
     # Whether this backbone uses BatchNorm-based latent normalization (Flux2)
     uses_bn_normalization: bool = False
     # Whether this backbone uses per-channel mean/std normalization (QwenImage)
@@ -95,6 +98,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         spatial_compression=8,
         vae_scale_factor=0.3611,
         vae_shift_factor=0.1159,
+        transformer_class="diffusers.FluxTransformer2DModel",
         default_resolution=(1024, 1024),
         default_num_inference_steps=28,
         default_guidance_scale=3.5,
@@ -120,6 +124,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         spatial_compression=8,
         vae_scale_factor=1.5305,
         vae_shift_factor=0.0609,
+        transformer_class="diffusers.SD3Transformer2DModel",
         default_resolution=(1024, 1024),
         default_num_inference_steps=28,
         default_guidance_scale=4.0,
@@ -134,6 +139,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         # Set to 0 — actual denormalization uses pipeline.vae.latent_norm running stats.
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.Flux2Transformer2DModel",
         uses_bn_normalization=True,
         default_resolution=(1024, 1024),
         default_num_inference_steps=50,
@@ -156,6 +162,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         # Same BatchNorm-based normalization as flux2 — denorm uses pipeline.vae.bn.
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.Flux2Transformer2DModel",
         uses_bn_normalization=True,
         default_resolution=(1024, 1024),
         default_num_inference_steps=4,
@@ -171,6 +178,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         # Same BatchNorm-based normalization as flux2 — denorm uses pipeline.vae.bn.
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.Flux2Transformer2DModel",
         uses_bn_normalization=True,
         default_resolution=(1024, 1024),
         default_num_inference_steps=4,
@@ -187,6 +195,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         # Actual denormalization reads pipeline.vae.config.latents_mean / latents_std.
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.QwenImageTransformer2DModel",
         uses_perchannel_normalization=True,
         has_temporal_dim=True,
         default_resolution=(1024, 1024),
@@ -206,6 +215,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         spatial_compression=8,
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.QwenImageTransformer2DModel",
         uses_perchannel_normalization=True,
         has_temporal_dim=True,
         default_resolution=(1024, 1024),
@@ -223,6 +233,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         # checkpoint. Set to 0 so denormalize_latent() reads from pipeline.vae.config.
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.ZImageTransformer2DModel",
         default_resolution=(1024, 1024),
         default_num_inference_steps=50,
         default_guidance_scale=5.0,
@@ -238,6 +249,7 @@ PIPELINE_REGISTRY: dict[str, DiffusionPipelineConfig] = {
         # read from pipeline.vae.config by denormalize_latent().
         vae_scale_factor=0.0,
         vae_shift_factor=0.0,
+        transformer_class="diffusers.ZImageTransformer2DModel",
         default_resolution=(1024, 1024),
         # The model card describes Turbo as an 8-NFE distilled model. Diffusers'
         # example uses num_inference_steps=9, yielding 8 non-zero scheduler jumps
@@ -255,13 +267,63 @@ def get_config(name: str) -> DiffusionPipelineConfig:
     return PIPELINE_REGISTRY[name]
 
 
+def _enable_low_vram_pipeline_offload(pipeline, gpu_id: int) -> None:
+    """Offload a pipeline while preserving GGUF parameter metadata.
+
+    Text encoders use layer-level offload. The quantized transformer and VAE use
+    component-level hooks because moving GGUF parameters through the meta device
+    drops their quantization type in accelerate's sequential offload path.
+    """
+    from accelerate import cpu_offload, cpu_offload_with_hook
+
+    execution_device = torch.device(f"cuda:{gpu_id}")
+    for component_name in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+        component = getattr(pipeline, component_name, None)
+        if component is not None:
+            cpu_offload(component, execution_device=execution_device, offload_buffers=True)
+
+    hooks = {}
+    transformer = getattr(pipeline, "transformer", None)
+    if transformer is not None:
+        _, hooks["transformer"] = cpu_offload_with_hook(transformer, execution_device=execution_device)
+
+    vae = getattr(pipeline, "vae", None)
+    if vae is not None:
+        _, hooks["vae"] = cpu_offload_with_hook(
+            vae,
+            execution_device=execution_device,
+            prev_module_hook=hooks.get("transformer"),
+        )
+
+    pipeline._pid_low_vram_offload_hooks = hooks
+
+
+def offload_low_vram_pipeline_component(pipeline, component_name: str) -> None:
+    """Move one component managed by PiD's low-VRAM hooks back to CPU."""
+    hook = getattr(pipeline, "_pid_low_vram_offload_hooks", {}).get(component_name)
+    if hook is not None:
+        hook.offload()
+
+
+def release_low_vram_pipeline(pipeline) -> None:
+    """Move every component managed by PiD's low-VRAM hooks back to CPU."""
+    for hook in getattr(pipeline, "_pid_low_vram_offload_hooks", {}).values():
+        hook.offload()
+
+
 # ---------------------------------------------------------------------------
 # Pipeline loading
 # ---------------------------------------------------------------------------
 
 
 def load_pipeline(
-    name: str, model_id: Optional[str] = None, dtype=torch.bfloat16, device: str = "cuda", cpu_offload: bool = False
+    name: str,
+    model_id: Optional[str] = None,
+    dtype=torch.bfloat16,
+    device: str = "cuda",
+    cpu_offload: bool = False,
+    low_vram_offload: bool = False,
+    gguf_transformer_path: Optional[str] = None,
 ):
     """Dynamically import and load a diffusers pipeline.
 
@@ -270,6 +332,11 @@ def load_pipeline(
             Keeps model weights on CPU and only moves the active component to GPU during
             forward pass. Essential for large models (Flux2, QwenImage, etc.) that exceed
             single-GPU VRAM when all components are loaded simultaneously.
+        low_vram_offload: Apply layer-level offload to text encoders and component-level
+            offload to the GGUF transformer and VAE. This is the backbone loading
+            strategy used by ``--low_vram``.
+        gguf_transformer_path: Local path or Hugging Face URL to a single-file GGUF
+            transformer. The pipeline loads its remaining components from ``model_id``.
 
     Returns (pipeline, cfg) where pipeline is ready to call and cfg is the
     DiffusionPipelineConfig for this backbone.
@@ -283,9 +350,42 @@ def load_pipeline(
     PipelineClass = getattr(mod, cls_name)
 
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    pipeline_kwargs = {"torch_dtype": dtype, "token": token}
+
+    if gguf_transformer_path is not None:
+        supported = [key for key, value in PIPELINE_REGISTRY.items() if value.transformer_class is not None]
+        if cfg.transformer_class is None:
+            raise ValueError(f"--gguf_transformer_path supports these backbones: {', '.join(supported)}")
+
+        transformer_module_path, transformer_cls_name = cfg.transformer_class.rsplit(".", 1)
+        transformer_mod = importlib.import_module(transformer_module_path)
+        TransformerClass = getattr(transformer_mod, transformer_cls_name)
+        GGUFQuantizationConfig = getattr(transformer_mod, "GGUFQuantizationConfig")
+
+        gguf_transformer_path = os.path.expandvars(os.path.expanduser(gguf_transformer_path))
+        print(
+            f"Loading {cfg.transformer_class} from GGUF {gguf_transformer_path} "
+            f"(config={model_id}, compute_dtype={dtype}) ..."
+        )
+        transformer = TransformerClass.from_single_file(
+            gguf_transformer_path,
+            quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
+            config=model_id,
+            subfolder="transformer",
+            torch_dtype=dtype,
+            token=token,
+        )
+        pipeline_kwargs["transformer"] = transformer
+
     print(f"Loading {cfg.pipeline_class} from {model_id} (dtype={dtype}) ...")
-    pipeline = PipelineClass.from_pretrained(model_id, torch_dtype=dtype, token=token)
-    if cpu_offload:
+    pipeline = PipelineClass.from_pretrained(model_id, **pipeline_kwargs)
+    if cpu_offload and low_vram_offload:
+        raise ValueError("Choose one pipeline offload strategy")
+    if low_vram_offload:
+        gpu_id = torch.cuda.current_device()
+        _enable_low_vram_pipeline_offload(pipeline, gpu_id)
+        print(f"Pipeline loaded with hybrid low-VRAM offload (gpu_id={gpu_id}).")
+    elif cpu_offload:
         # Only the active component (text encoder / transformer / VAE) lives on GPU at a time.
         # enable_model_cpu_offload() defaults to gpu_id=0 — must pass the correct device
         # explicitly for multi-GPU torchrun, otherwise all ranks pile onto GPU 0.

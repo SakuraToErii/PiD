@@ -24,10 +24,16 @@ def load_model_from_checkpoint(
     seed=0,
     experiment_opts: list[str] = [],
     strict=True,
+    low_vram=False,
 ):
     config_module = get_config_module(config_file)
     config = importlib.import_module(config_module).make_config()
     config = override(config, ["--", f"experiment={experiment_name}"] + experiment_opts)
+
+    if low_vram:
+        config.model.config.low_vram = True
+        if hasattr(config.model.config, "ema") and config.model.config.ema.enabled:
+            config.model.config.ema.enabled = False
 
     if instantiate_ema is False and hasattr(config.model.config, "ema") and config.model.config.ema.enabled:
         config.model.config.ema.enabled = False
@@ -48,7 +54,12 @@ def load_model_from_checkpoint(
 
     if checkpoint_path.endswith(".pth"):
         log.info(f"Loading model from consolidated checkpoint {checkpoint_path}")
-        model.load_state_dict(easy_io.load(checkpoint_path), strict=strict)
+        if low_vram and os.path.isfile(checkpoint_path):
+            state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
+        else:
+            state_dict = easy_io.load(checkpoint_path)
+        model.load_state_dict(state_dict, strict=strict)
+        del state_dict
     else:
         log.info(f"Loading model from dcp checkpoint {checkpoint_path}")
         checkpointer = DistributedCheckpointer(config.checkpoint, config.job, callbacks=None, disable_async=True)

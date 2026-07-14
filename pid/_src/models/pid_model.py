@@ -661,10 +661,10 @@ class PidModel(PixelDiTModel):
             raise ValueError(f"Expected {B} captions for LQ_latent batch, got {captions!r}")
 
         caption_embs, emb_masks = self._encode_text_raw(captions)
-        caption_embs = caption_embs.unsqueeze(1)  # [B, 1, L, C]
+        caption_embs = caption_embs.to(device="cuda").unsqueeze(1)  # [B, 1, L, C]
 
         # Null conditioning for CFG
-        null_y = self._null_caption_embs.unsqueeze(1).repeat(B, 1, 1, 1)
+        null_y = self._null_caption_embs.to(device="cuda").unsqueeze(1).repeat(B, 1, 1, 1)
 
         model_dtype = next(net.parameters()).dtype
 

@@ -49,6 +49,7 @@ def load_our_decoder(args, experiment_opts: list, is_rank0: bool):
         experiment_opts=experiment_opts,
         strict=False,
         load_ema_to_reg=args.load_ema_to_reg,
+        low_vram=getattr(args, "low_vram", False),
     )
     model.eval()
     if getattr(args, "compile", False):

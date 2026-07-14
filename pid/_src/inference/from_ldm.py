@@ -68,6 +68,7 @@ PYTHONPATH=. torchrun --nproc_per_node=4 -m pid._src.inference.from_ldm \
 (`dinov2` / `siglip` need the upstream RAE / Scale-RAE repos — see docs/dinov2_siglip.md.)
 """
 
+import gc
 import logging
 import os
 
@@ -90,6 +91,8 @@ from pid._src.inference.pipeline_registry import (
     decode_with_pipeline_vae,
     extract_latent,
     load_pipeline,
+    offload_low_vram_pipeline_component,
+    release_low_vram_pipeline,
 )
 from pid._src.inference.step_capture import XtCaptureCallback
 
@@ -152,15 +155,29 @@ def run_ldm_demo(args):
                 msg = "from disk" if r == 0 else "from OS cache"
                 logger.info(f"[Rank {rank}] Loading {backbone} pipeline ({msg}) ...")
                 pipeline, pipe_cfg = load_pipeline(
-                    backbone, args.backbone_model_id, dtype=dtype, cpu_offload=args.cpu_offload
+                    backbone,
+                    args.backbone_model_id,
+                    dtype=dtype,
+                    cpu_offload=args.cpu_offload,
+                    low_vram_offload=args.low_vram,
+                    gguf_transformer_path=args.gguf_transformer_path,
                 )
             dist.barrier()
     else:
         logger.info(f"Loading {backbone} pipeline ...")
-        pipeline, pipe_cfg = load_pipeline(backbone, args.backbone_model_id, dtype=dtype, cpu_offload=args.cpu_offload)
+        pipeline, pipe_cfg = load_pipeline(
+            backbone,
+            args.backbone_model_id,
+            dtype=dtype,
+            cpu_offload=args.cpu_offload,
+            low_vram_offload=args.low_vram,
+            gguf_transformer_path=args.gguf_transformer_path,
+        )
 
     # ---- Load our pixel decoder ----
-    model = load_our_decoder(args, experiment_opts, is_rank0)
+    # Low-VRAM runs release the full backbone pipeline before constructing PiD.
+    model = None if args.low_vram else load_our_decoder(args, experiment_opts, is_rank0)
+    deferred_steps = []
 
     output_dir = args.output_dir or f"./results/official_demo/{backbone}"
     os.makedirs(output_dir, exist_ok=True)
@@ -193,6 +210,8 @@ def run_ldm_demo(args):
             generator=generator,
         )
         gen_kwargs.update(pipe_cfg.extra_generate_kwargs)
+        if args.max_sequence_length is not None:
+            gen_kwargs["max_sequence_length"] = args.max_sequence_length
         if xt_cb is not None:
             gen_kwargs["callback_on_step_end"] = xt_cb
             gen_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
@@ -208,16 +227,15 @@ def run_ldm_demo(args):
             # VAE decode (baseline) — returns (1, 3, H, W) in [0, 1]
             with torch.no_grad():
                 vae_img_01 = decode_with_pipeline_vae(pipeline, latent, pipe_cfg)
+            if args.low_vram:
+                offload_low_vram_pipeline_component(pipeline, "vae")
 
-            run_ours_and_save_step(
-                model=model,
+            step_kwargs = dict(
                 args=args,
                 tag=tag,
                 sample_id=sample_id,
                 prompt_idx=prompt_idx,
                 step_label=step_label,
-                latent=latent,
-                baseline_01=vae_img_01,
                 sigma=sigma,
                 caption=prompt,
                 output_dir=output_dir,
@@ -225,6 +243,43 @@ def run_ldm_demo(args):
                 baseline_subdir="vae_decode",
                 baseline_upload_tag_prefix=f"{backbone}_vae_decode",
             )
+            if args.low_vram:
+                deferred_steps.append(
+                    (
+                        step_kwargs,
+                        latent.detach().to(device="cpu", dtype=dtype),
+                        (vae_img_01.detach().clamp(0, 1).mul(255).round().to(torch.uint8).cpu()),
+                    )
+                )
+            else:
+                run_ours_and_save_step(
+                    model=model,
+                    latent=latent,
+                    baseline_01=vae_img_01,
+                    **step_kwargs,
+                )
+        if args.low_vram:
+            del raw_output, final_latent, latent, vae_img_01
+
+    if args.low_vram:
+        if is_rank0:
+            logger.info(f"Backbone stage complete; releasing pipeline before PiD ({len(deferred_steps)} decode step(s)).")
+        release_low_vram_pipeline(pipeline)
+        if hasattr(pipeline, "maybe_free_model_hooks"):
+            pipeline.maybe_free_model_hooks()
+        del pipeline
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        model = load_our_decoder(args, experiment_opts, is_rank0)
+        for step_kwargs, latent_cpu, baseline_u8 in deferred_steps:
+            run_ours_and_save_step(
+                model=model,
+                latent=latent_cpu,
+                baseline_01=baseline_u8.float().div(255),
+                **step_kwargs,
+            )
+        deferred_steps.clear()
 
     if uploader is not None:
         if is_rank0:

@@ -233,10 +233,28 @@ def build_ldm_parser(backbone: str) -> argparse.ArgumentParser:
             default=None,
             help=f"Backbone CFG scale. Default: {cfg.default_guidance_scale}",
         )
-        parser.add_argument(
+        offload_group = parser.add_mutually_exclusive_group()
+        offload_group.add_argument(
             "--cpu_offload",
             action="store_true",
             help="Use enable_model_cpu_offload (needed for large models like Flux2 / QwenImage on small GPUs)",
+        )
+        offload_group.add_argument(
+            "--low_vram",
+            action="store_true",
+            help="8GB-class mode: hybrid-offload the backbone, release it before loading PiD, and use BF16 PiD weights",
+        )
+        parser.add_argument(
+            "--gguf_transformer_path",
+            type=str,
+            default=None,
+            help="Local path or Hugging Face URL to a GGUF transformer; other pipeline components use --backbone_model_id",
+        )
+        parser.add_argument(
+            "--max_sequence_length",
+            type=int,
+            default=None,
+            help="Override the backbone text-token limit; smaller values reduce prompt-encoding work and memory",
         )
         prompt_group = parser.add_mutually_exclusive_group(required=True)
         prompt_group.add_argument("--prompt", type=str, default=None, help="Single inline prompt string")
@@ -305,6 +323,11 @@ def build_clean_parser(backbone: str) -> argparse.ArgumentParser:
     # from_clean historically defaulted --seed to 5 — preserve for reproducibility.
     _add_common_decoder_args(parser, default_output_subdir="official_demo_from_clean", default_seed=5)
     parser.add_argument("--group_name", type=str, default="official_demo_from_clean", help="S3 group name")
+    parser.add_argument(
+        "--low_vram",
+        action="store_true",
+        help="8GB-class mode: keep PiD in BF16, place its frozen text encoder on CPU, and skip the EMA duplicate",
+    )
 
     # Input source (mutually exclusive, required): single --input_path OR a JSONL --manifest.
     input_group = parser.add_mutually_exclusive_group(required=True)

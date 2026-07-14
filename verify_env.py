@@ -27,6 +27,7 @@ THIRD_PARTY_PACKAGES = [
     "safetensors",
     "huggingface_hub",
     "sentencepiece",
+    "gguf",
     # Imaging / IO.
     "numpy",
     "pandas",
@@ -57,6 +58,15 @@ DIFFUSERS_PIPELINES = [
     "Flux2Pipeline",
     "StableDiffusion3Pipeline",
     "ZImagePipeline",
+]
+
+GGUF_DIFFUSERS_COMPONENTS = [
+    "GGUFQuantizationConfig",
+    "FluxTransformer2DModel",
+    "Flux2Transformer2DModel",
+    "SD3Transformer2DModel",
+    "QwenImageTransformer2DModel",
+    "ZImageTransformer2DModel",
 ]
 
 # The two unified demo dispatchers + the dataset generator. Each backbone is selected
@@ -102,6 +112,19 @@ def main():
         import diffusers
 
         for cls in DIFFUSERS_PIPELINES:
+            present = hasattr(diffusers, cls)
+            print(f"  [{'PASS' if present else 'FAIL'}] diffusers.{cls}")
+            if not present:
+                failures.append((f"diffusers.{cls}", "attribute not present on diffusers module"))
+    except Exception:
+        # `diffusers` import itself failed; already counted above.
+        pass
+
+    section("Diffusers GGUF components")
+    try:
+        import diffusers
+
+        for cls in GGUF_DIFFUSERS_COMPONENTS:
             present = hasattr(diffusers, cls)
             print(f"  [{'PASS' if present else 'FAIL'}] diffusers.{cls}")
             if not present:
